@@ -28,6 +28,52 @@ import UIKit
 import Photos
 import PhotosUI
 
+/// 串行处理预览音频会话，避免在主线程激活或停用。
+private final class ZLPreviewAudioSession {
+    private static let queue = DispatchQueue(label: "com.artzeco.zl-preview-audio", qos: .userInitiated)
+    /// 仅在音频队列访问，旧 Cell 不得停用新 Cell 的会话。
+    private static var ownerID: UUID?
+    private var requestID: UUID?
+
+    var hasRequest: Bool { requestID != nil }
+
+    deinit {
+        deactivate()
+    }
+
+    func activate(completion: @escaping (Bool) -> Void) {
+        let id = UUID()
+        requestID = id
+        Self.queue.async { [weak self] in
+            let activated: Bool
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback)
+                try session.setActive(true)
+                Self.ownerID = id
+                activated = true
+            } catch {
+                activated = false
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, requestID == id else { return }
+                if !activated { requestID = nil }
+                completion(activated)
+            }
+        }
+    }
+
+    func deactivate() {
+        guard let id = requestID else { return }
+        requestID = nil
+        Self.queue.async {
+            guard Self.ownerID == id else { return }
+            Self.ownerID = nil
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+}
+
 class ZLPreviewBaseCell: UICollectionViewCell, UIGestureRecognizerDelegate {
     lazy var longGes: UILongPressGestureRecognizer = {
         let ges = UILongPressGestureRecognizer(target: self, action: #selector(longPressAction(_:)))
@@ -151,6 +197,11 @@ class ZLPreviewBaseCell: UICollectionViewCell, UIGestureRecognizerDelegate {
 // MARK: local image preview cell
 
 class ZLLocalImagePreviewCell: ZLPreviewBaseCell {
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        super.gestureRecognizerShouldBegin(gestureRecognizer)
+            && (preview.shouldBeginImageGesture?(gestureRecognizer, preview.imageView) ?? true)
+    }
+
     override var currentImage: UIImage? { preview.image }
     
     override var scrollView: UIScrollView? { preview.scrollView }
@@ -516,6 +567,7 @@ class ZLLivePhotoPreviewCell: ZLPreviewBaseCell {
 // MARK: video preview cell
 
 class ZLVideoPreviewCell: ZLPreviewBaseCell {
+    private let audioSession = ZLPreviewAudioSession()
     override var currentImage: UIImage? {
         return imageView.image
     }
@@ -591,7 +643,8 @@ class ZLVideoPreviewCell: ZLPreviewBaseCell {
     
     deinit {
         cancelDownloadVideo()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        player?.pause()
+        audioSession.deactivate()
         zl_debugPrint("ZLVideoPreviewCell deinit")
     }
     
@@ -627,6 +680,7 @@ class ZLVideoPreviewCell: ZLPreviewBaseCell {
     }
     
     override func didEndDisplaying() {
+        pausePlayer(seekToZero: false)
         imageView.isHidden = false
         NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: player?.currentItem)
 
@@ -649,6 +703,7 @@ class ZLVideoPreviewCell: ZLPreviewBaseCell {
     }
     
     private func configureCell() {
+        pausePlayer(seekToZero: false)
         imageView.image = nil
         imageView.isHidden = false
         syncErrorLabel.isHidden = true
@@ -731,16 +786,23 @@ class ZLVideoPreviewCell: ZLPreviewBaseCell {
     @objc private func playBtnClick() {
         let currentTime = player?.currentItem?.currentTime()
         let duration = player?.currentItem?.duration
-        if !isPlaying {
+        if !isPlaying, !audioSession.hasRequest {
             if currentTime?.value == duration?.value {
                 player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
             }
-            imageView.isHidden = true
-            try? AVAudioSession.sharedInstance().setCategory(.playback)
-            try? AVAudioSession.sharedInstance().setActive(true, options: .notifyOthersOnDeactivation)
-            player?.play()
-            playBtn.setImage(nil, for: .normal)
-            singleTapBlock?()
+            guard let player else { return }
+            audioSession.activate { [weak self, weak player] activated in
+                guard let self, let player, self.player === player else { return }
+                guard activated, window != nil,
+                      UIApplication.shared.applicationState == .active else {
+                    audioSession.deactivate()
+                    return
+                }
+                imageView.isHidden = true
+                player.play()
+                playBtn.setImage(nil, for: .normal)
+                singleTapBlock?()
+            }
         } else {
             pausePlayer(seekToZero: false)
         }
@@ -760,12 +822,10 @@ class ZLVideoPreviewCell: ZLPreviewBaseCell {
     ///   - ignorePlayStatus: 是否忽略当前播放器播放状态（
     /// - Note: 由于`iOS16`后，收到`AVPlayerItem.didPlayToEndTimeNotification`通知后，`player`的`rate`值已经是`0`，所以会被`guard isPlaying else { return }`拦截。所以加了`ignorePlayStatus`参数
     private func pausePlayer(seekToZero: Bool, ignorePlayStatus: Bool = false) {
-        guard isPlaying || ignorePlayStatus else { return }
+        guard isPlaying || audioSession.hasRequest || ignorePlayStatus else { return }
         
         player?.pause()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        }
+        audioSession.deactivate()
         
         if seekToZero {
             player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
@@ -784,7 +844,71 @@ class ZLVideoPreviewCell: ZLPreviewBaseCell {
 // MARK: net video preview cell
 
 class ZLNetVideoPreviewCell: ZLPreviewBaseCell {
+    private let audioSession = ZLPreviewAudioSession()
     private var player: AVPlayer?
+    private var itemStatusObservation: NSKeyValueObservation?
+    private var timeObserver: Any?
+    private var seekRevision = 0
+    private var isScrubbing = false
+    private var isSeeking = false
+    private var targetSeekTime: CMTime?
+    private var resumesAfterScrubbing = false
+
+    var showsPlaybackControls = false {
+        didSet {
+            guard showsPlaybackControls != oldValue else { return }
+            playBtn.isHidden = showsPlaybackControls
+            if showsPlaybackControls {
+                installPlaybackControls()
+            } else {
+                playbackControls.isHidden = true
+                cancelScrubbing()
+                stopObservingPlaybackTime()
+            }
+        }
+    }
+
+    var onScrubbingChanged: ((Bool) -> Void)?
+
+    private lazy var playbackButton: UIButton = {
+        let button = UIButton(type: .system)
+        button.tintColor = .white
+        button.setPreferredSymbolConfiguration(.init(pointSize: 18, weight: .semibold), forImageIn: .normal)
+        button.addTarget(self, action: #selector(playBtnClick), for: .touchUpInside)
+        return button
+    }()
+
+    private lazy var progressSlider: UISlider = {
+        let slider = UISlider()
+        slider.minimumTrackTintColor = .white
+        slider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.34)
+        slider.accessibilityLabel = "播放进度"
+        slider.addTarget(self, action: #selector(beginScrubbing), for: .touchDown)
+        slider.addTarget(self, action: #selector(updateScrubbing), for: .valueChanged)
+        slider.addTarget(self, action: #selector(endScrubbing), for: [.touchUpInside, .touchUpOutside])
+        slider.addTarget(self, action: #selector(scrubbingTouchCancelled), for: .touchCancel)
+        return slider
+    }()
+
+    private let playbackTimeLabel: UILabel = {
+        let label = UILabel()
+        label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        label.textAlignment = .right
+        label.textColor = .white
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return label
+    }()
+
+    private lazy var playbackControls: UIStackView = {
+        let bar = UIStackView(arrangedSubviews: [playbackButton, progressSlider, playbackTimeLabel])
+        bar.alignment = .center
+        bar.spacing = 10
+        bar.layoutMargins = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 12)
+        bar.isLayoutMarginsRelativeArrangement = true
+        bar.backgroundColor = UIColor.black.withAlphaComponent(0.78)
+        bar.layer.cornerRadius = 16
+        return bar
+    }()
     
     var playerLayer: AVPlayerLayer?
     
@@ -842,7 +966,11 @@ class ZLNetVideoPreviewCell: ZLPreviewBaseCell {
     }
     
     deinit {
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if let timeObserver {
+            player?.removeTimeObserver(timeObserver)
+        }
+        player?.pause()
+        audioSession.deactivate()
         zl_debugPrint("ZLNetVideoPreviewCell deinit")
     }
     
@@ -870,7 +998,10 @@ class ZLNetVideoPreviewCell: ZLPreviewBaseCell {
     }
     
     override func didEndDisplaying() {
-        player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+        cancelScrubbing()
+        stopObservingPlaybackTime()
+        pausePlayer(seekToZero: true, ignorePlayStatus: true)
+        updatePlaybackControls(position: .zero)
     }
     
     override func animateImageFrame(convertTo view: UIView) -> CGRect {
@@ -881,72 +1012,267 @@ class ZLNetVideoPreviewCell: ZLPreviewBaseCell {
         contentView.addSubview(playerView)
         contentView.addSubview(coverImageView)
         contentView.addSubview(playBtn)
+        singleTapGes.delegate = self
         contentView.addGestureRecognizer(singleTapGes)
         
         NotificationCenter.default.addObserver(self, selector: #selector(appWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
     }
     
     @objc private func playBtnClick() {
+        guard !showsPlaybackControls || (playBtn.isEnabled && !isScrubbing && !isSeeking) else { return }
         let currentTime = player?.currentItem?.currentTime()
         let duration = player?.currentItem?.duration
-        if player?.rate == 0 {
-            if currentTime?.value == duration?.value {
+        if player?.rate == 0, !audioSession.hasRequest {
+            if let currentTime, let duration, duration.seconds > 0, currentTime >= duration {
                 player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
             }
             
-            coverImageView.isHidden = true
-            player?.play()
-            try? AVAudioSession.sharedInstance().setCategory(.playback)
-            try? AVAudioSession.sharedInstance().setActive(true, options: .notifyOthersOnDeactivation)
-            playBtn.setImage(nil, for: .normal)
-            singleTapBlock?()
+            guard let player else { return }
+            audioSession.activate { [weak self, weak player] activated in
+                guard let self, let player, self.player === player else { return }
+                guard activated, window != nil,
+                      UIApplication.shared.applicationState == .active else {
+                    audioSession.deactivate()
+                    updatePlaybackControls()
+                    return
+                }
+                guard !isScrubbing, !isSeeking else { return }
+                coverImageView.isHidden = true
+                player.play()
+                playBtn.setImage(nil, for: .normal)
+                singleTapBlock?()
+                updatePlaybackControls()
+            }
+            updatePlaybackControls()
         } else {
             pausePlayer(seekToZero: false)
         }
     }
     
     @objc private func playFinish() {
+        guard !isScrubbing, !isSeeking else { return }
         coverImageView.isHidden = false
         pausePlayer(seekToZero: true, ignorePlayStatus: true)
+        updatePlaybackControls(position: .zero)
     }
     
     @objc private func appWillResignActive() {
+        cancelScrubbing()
         pausePlayer(seekToZero: false)
     }
     
     override func willDisplay() {
         coverImageView.isHidden = false
+        observePlaybackTime()
+        updatePlaybackControls()
     }
     
     override func previewVCScroll() {
+        guard !isScrubbing else { return }
+        cancelScrubbing()
         pausePlayer(seekToZero: false)
     }
     
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         true
     }
-    
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard showsPlaybackControls, let view = touch.view else { return true }
+        return view !== playbackControls && !view.isDescendant(of: playbackControls)
+    }
+
+    func playbackControlsContain(_ point: CGPoint, from view: UIView) -> Bool {
+        showsPlaybackControls && playbackControls.bounds.contains(playbackControls.convert(point, from: view))
+    }
+
+    private func installPlaybackControls() {
+        playbackControls.isHidden = false
+        guard playbackControls.superview == nil else { return }
+        playbackControls.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(playbackControls)
+        let safeArea = contentView.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            playbackControls.leadingAnchor.constraint(equalTo: safeArea.leadingAnchor, constant: 16),
+            playbackControls.trailingAnchor.constraint(equalTo: safeArea.trailingAnchor, constant: -16),
+            playbackControls.bottomAnchor.constraint(equalTo: safeArea.bottomAnchor, constant: -16),
+            playbackButton.widthAnchor.constraint(equalToConstant: 44),
+            playbackButton.heightAnchor.constraint(equalToConstant: 48)
+        ])
+    }
+
+    private func observePlaybackTime() {
+        guard showsPlaybackControls, timeObserver == nil, let player else { return }
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main
+        ) { [weak self, weak player] time in
+            guard let self, let player, self.player === player else { return }
+            updatePlaybackControls(position: time)
+        }
+    }
+
+    private func stopObservingPlaybackTime() {
+        if let timeObserver {
+            player?.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
+        }
+    }
+
+    private var playableDuration: Double {
+        guard let item = player?.currentItem, item.status == .readyToPlay,
+              item.duration.seconds.isFinite, item.duration.seconds > 0 else { return 0 }
+        return item.duration.seconds
+    }
+
+    private func updatePlaybackControls(position: CMTime? = nil) {
+        guard showsPlaybackControls else { return }
+        let wantsPlayback = isPlaying || audioSession.hasRequest
+        playbackButton.setImage(UIImage(systemName: wantsPlayback ? "pause.fill" : "play.fill"), for: .normal)
+        playbackButton.accessibilityLabel = wantsPlayback ? "暂停" : "播放"
+        playbackButton.isEnabled = playBtn.isEnabled && !isScrubbing && !isSeeking
+        let duration = playableDuration
+        progressSlider.isEnabled = playBtn.isEnabled && duration > 0
+        guard !isScrubbing, !isSeeking else { return }
+        progressSlider.maximumValue = duration > 0 ? Float(duration) : 1
+        let seconds = (position ?? player?.currentTime() ?? .zero).seconds
+        progressSlider.value = Float(seconds.isFinite ? max(0, min(seconds, duration)) : 0)
+        showPlaybackTime()
+    }
+
+    private func showPlaybackTime() {
+        playbackTimeLabel.text = "\(timestamp(Double(progressSlider.value))) / \(timestamp(playableDuration))"
+    }
+
+    private func timestamp(_ seconds: Double) -> String {
+        let elapsed = Int(seconds)
+        if elapsed >= 3600 {
+            return String(format: "%d:%02d:%02d", elapsed / 3600, elapsed / 60 % 60, elapsed % 60)
+        }
+        return String(format: "%d:%02d", elapsed / 60, elapsed % 60)
+    }
+
+    @objc private func beginScrubbing() {
+        guard let player, playableDuration > 0 else { return }
+        resumesAfterScrubbing = resumesAfterScrubbing || isPlaying || audioSession.hasRequest
+        isScrubbing = true
+        player.pause()
+        onScrubbingChanged?(true)
+        updatePlaybackControls()
+    }
+
+    @objc private func updateScrubbing() {
+        showPlaybackTime()
+        requestSeek(to: progressSlider.value)
+    }
+
+    @objc private func endScrubbing() {
+        guard isScrubbing else { return }
+        isScrubbing = false
+        onScrubbingChanged?(false)
+        requestSeek(to: progressSlider.value)
+    }
+
+    @objc private func scrubbingTouchCancelled() {
+        let shouldResume = resumesAfterScrubbing
+        cancelScrubbing()
+        if shouldResume { resumePlaybackIfActive() }
+    }
+
+    private func cancelScrubbing() {
+        if isSeeking {
+            seekRevision += 1
+            player?.currentItem?.cancelPendingSeeks()
+        }
+        isSeeking = false
+        targetSeekTime = nil
+        resumesAfterScrubbing = false
+        if isScrubbing {
+            isScrubbing = false
+            onScrubbingChanged?(false)
+        }
+        updatePlaybackControls()
+    }
+
+    private func requestSeek(to value: Float) {
+        guard let player, let item = player.currentItem, playableDuration > 0 else {
+            cancelScrubbing()
+            return
+        }
+        let seconds = min(max(0, Double(value)), playableDuration)
+        let time = value >= progressSlider.maximumValue
+            ? item.duration
+            : CMTime(seconds: seconds, preferredTimescale: 600)
+        targetSeekTime = time
+        // Wait for the current frame to finish seeking and keep just the newest slider position.
+        guard !isSeeking else { return }
+        if player.currentTime() == time {
+            finishSeek()
+        } else {
+            seek(player, to: time)
+        }
+    }
+
+    private func seek(_ player: AVPlayer, to time: CMTime) {
+        isSeeking = true
+        updatePlaybackControls()
+        let revision = seekRevision
+        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] finished in
+            ZLMainAsync {
+                guard let self, let player, self.player === player, self.seekRevision == revision else { return }
+                if finished {
+                    self.coverImageView.isHidden = true
+                }
+                if let latest = self.targetSeekTime, latest != time, self.playableDuration > 0 {
+                    self.seek(player, to: latest)
+                } else {
+                    self.finishSeek()
+                }
+            }
+        }
+    }
+
+    private func finishSeek() {
+        isSeeking = false
+        targetSeekTime = nil
+        if !isScrubbing, resumesAfterScrubbing {
+            resumesAfterScrubbing = false
+            resumePlaybackIfActive()
+        }
+        updatePlaybackControls()
+    }
+
+    private func resumePlaybackIfActive() {
+        guard audioSession.hasRequest, UIApplication.shared.applicationState == .active, window != nil else { return }
+        player?.play()
+    }
+
     /// 暂停播放器
     /// - Parameters:
     ///   - seekToZero: 是否seek到0秒
     ///   - ignorePlayStatus: 是否忽略当前播放器播放状态（
     /// - Note: 由于`iOS16`后，收到`AVPlayerItem.didPlayToEndTimeNotification`通知后，`player`的`rate`值已经是`0`，所以会被`guard isPlaying else { return }`拦截。所以加了`ignorePlayStatus`参数
     private func pausePlayer(seekToZero: Bool, ignorePlayStatus: Bool = false) {
-        guard isPlaying || ignorePlayStatus else { return }
+        guard isPlaying || audioSession.hasRequest || ignorePlayStatus else { return }
         
         player?.pause()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        }
+        audioSession.deactivate()
         if seekToZero {
             player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
         }
         
         playBtn.setImage(.zl.getImage("zl_playVideo"), for: .normal)
         singleTapBlock?()
+        updatePlaybackControls()
     }
     
     func configureCell(videoURL: URL, httpHeader: [String: Any]?, coverImageBlock: (() -> (image: UIImage?, size: CGSize?))?) {
+        pausePlayer(seekToZero: false)
+        cancelScrubbing()
+        stopObservingPlaybackTime()
+        itemStatusObservation?.invalidate()
+        if let previous = player?.currentItem {
+            NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: previous)
+        }
         videoURLString = videoURL.absoluteString
         player = nil
         playerLayer?.removeFromSuperlayer()
@@ -970,24 +1296,24 @@ class ZLNetVideoPreviewCell: ZLPreviewBaseCell {
         playerView.frame = bounds
         playerLayer?.frame = bounds
         calculatePlayerFrame(for: item) { [weak self] rect in
-            self?.playerView.frame = rect
-            self?.coverImageView.frame = rect
+            guard let self, self.player?.currentItem === item else { return }
+            self.playerView.frame = rect
+            self.coverImageView.frame = rect
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            self?.playerLayer?.frame = CGRect(origin: .zero, size: rect.size)
+            self.playerLayer?.frame = CGRect(origin: .zero, size: rect.size)
             CATransaction.commit()
         }
         playerView.layer.insertSublayer(playerLayer!, at: 0)
         
-        var observer: NSKeyValueObservation?
-        observer = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
-            if observedItem.status == .readyToPlay {
-                observer?.invalidate()
-                observedItem.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-                    self?.playBtn.isEnabled = true
-                }
+        itemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
+            ZLMainAsync {
+                guard let self, self.player?.currentItem === observedItem else { return }
+                self.playBtn.isEnabled = observedItem.status == .readyToPlay
+                self.updatePlaybackControls()
             }
         }
+        updatePlaybackControls()
         
         NotificationCenter.default.addObserver(self, selector: #selector(playFinish), name: AVPlayerItem.didPlayToEndTimeNotification, object: player?.currentItem)
     }
@@ -1067,7 +1393,13 @@ class ZLNetVideoPreviewCell: ZLPreviewBaseCell {
 
 // MARK: class ZLPreviewView
 
-class ZLPreviewView: UIView {
+class ZLPreviewView: UIView, UIGestureRecognizerDelegate {
+    var shouldBeginImageGesture: ((UIGestureRecognizer, UIImageView) -> Bool)?
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        shouldBeginImageGesture?(gestureRecognizer, imageView) ?? true
+    }
+
     private static let defaultMaxZoomScale: CGFloat = 3
     
     private lazy var progressView = ZLProgressView()
@@ -1147,10 +1479,12 @@ class ZLPreviewView: UIView {
         addSubview(progressView)
         
         let singleTap = UITapGestureRecognizer(target: self, action: #selector(singleTapAction(_:)))
+        singleTap.delegate = self
         scrollView.addGestureRecognizer(singleTap)
         
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(doubleTapAction(_:)))
         doubleTap.numberOfTapsRequired = 2
+        doubleTap.delegate = self
         scrollView.addGestureRecognizer(doubleTap)
         
         singleTap.require(toFail: doubleTap)
