@@ -170,11 +170,17 @@ public class ZLImagePreviewController: UIViewController {
     @objc public var delegate: ZLImagePreviewControllerDelegate?
     
     @objc public var longPressBlock: ((_ vc: ZLImagePreviewController?, _ index: Int) -> Void)?
+
+    /// Allows an embedded image interaction to take precedence over viewer gestures.
+    public var shouldBeginImageGesture: ((UIGestureRecognizer, UIImageView) -> Bool)?
     
     @objc public var doneBlock: (([Any]) -> Void)?
     @objc public var didDisappearBlock: (() -> Void)?
     
     @objc public var videoHttpHeader: [String: Any]?
+
+    /// Add transport controls to video URL pages.
+    @objc public var showsVideoPlaybackControls = false
     
     @objc public var netVideoCoverImageBlock: ((_ url: URL) -> UIImage?)?
     
@@ -389,10 +395,13 @@ public class ZLImagePreviewController: UIViewController {
                 return false
             }
             
-            guard self.collectionView.cellForItem(at: IndexPath(row: self.currentIndex, section: 0)) != nil else {
+            guard let cell = self.collectionView.cellForItem(at: IndexPath(row: self.currentIndex, section: 0)) else {
                 return false
             }
-            
+            if let video = cell as? ZLNetVideoPreviewCell,
+               video.playbackControlsContain(point, from: self.view) {
+                return false
+            }
             return true
         }
         dismissInteractiveTransition?.startTransition = { [weak self] in
@@ -440,6 +449,10 @@ public class ZLImagePreviewController: UIViewController {
     
     private func resetSubViewStatus() {
         indexLabel.text = String(currentIndex + 1) + " / " + String(datas.count)
+        if showsVideoPlaybackControls, datas.indices.contains(currentIndex) {
+            let url = datas[currentIndex] as? URL
+            collectionView.delaysContentTouches = url.flatMap { urlType?($0) } != .video
+        }
         
         if showSelectBtn {
             selectBtn.isSelected = selectStatus[currentIndex]
@@ -648,6 +661,9 @@ extension ZLImagePreviewController: UICollectionViewDataSource, UICollectionView
                 let cell = collectionView.dequeueReusableCell(withReuseIdentifier: ZLNetImagePreviewCell.zl.identifier, for: indexPath) as! ZLNetImagePreviewCell
                 cell.image = nil
                 
+                cell.preview.shouldBeginImageGesture = { [weak self] gesture, imageView in
+                    self?.shouldBeginImageGesture?(gesture, imageView) ?? true
+                }
                 urlImageLoader?(url, cell.preview.imageView, { [weak cell] progress in
                     ZLMainAsync {
                         cell?.progress = progress
@@ -662,6 +678,10 @@ extension ZLImagePreviewController: UICollectionViewDataSource, UICollectionView
             } else {
                 let cell = collectionView.dequeueReusableCell(withReuseIdentifier: ZLNetVideoPreviewCell.zl.identifier, for: indexPath) as! ZLNetVideoPreviewCell
                 
+                cell.showsPlaybackControls = showsVideoPlaybackControls
+                cell.onScrubbingChanged = { [weak self] scrubbing in
+                    self?.collectionView.panGestureRecognizer.isEnabled = !scrubbing
+                }
                 cell.configureCell(videoURL: url, httpHeader: videoHttpHeader) { [weak self] in
                     (image: self?.netVideoCoverImageBlock?(url), size: nil)
                 }
